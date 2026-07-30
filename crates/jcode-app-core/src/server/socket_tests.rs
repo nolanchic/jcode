@@ -105,6 +105,80 @@ fn daemon_lock_serializes_server_processes() {
 }
 
 #[cfg(unix)]
+#[test]
+fn daemon_lock_stamps_owner_pid_and_version() {
+    let _guard = crate::storage::lock_test_env();
+    let temp = tempfile::tempdir().expect("tempdir");
+    let prev_runtime = std::env::var_os("JCODE_RUNTIME_DIR");
+    crate::env::set_var("JCODE_RUNTIME_DIR", temp.path());
+
+    let lock_path = daemon_lock_path();
+    let _held = try_acquire_daemon_lock(&lock_path)
+        .expect("acquire daemon lock")
+        .expect("daemon lock should succeed");
+
+    // The holder writes its own pid + version into the lock file.
+    let contents = std::fs::read_to_string(&lock_path).expect("read lock file");
+    assert!(
+        contents.contains(&format!("pid={}", std::process::id())),
+        "lock file should list the holding pid; got: {contents:?}"
+    );
+    assert!(
+        contents.contains(&format!("version={}", jcode_build_meta::version())),
+        "lock file should list the jcode version; got: {contents:?}"
+    );
+
+    if let Some(prev_runtime) = prev_runtime {
+        crate::env::set_var("JCODE_RUNTIME_DIR", prev_runtime);
+    } else {
+        crate::env::remove_var("JCODE_RUNTIME_DIR");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn daemon_lock_conflict_reports_owner_and_keeps_matched_prefix() {
+    use super::socket::acquire_daemon_lock;
+
+    let _guard = crate::storage::lock_test_env();
+    let temp = tempfile::tempdir().expect("tempdir");
+    let prev_runtime = std::env::var_os("JCODE_RUNTIME_DIR");
+    crate::env::set_var("JCODE_RUNTIME_DIR", temp.path());
+
+    // Hold the lock so the second attempt must fail.
+    let _held = try_acquire_daemon_lock(&daemon_lock_path())
+        .expect("acquire first daemon lock")
+        .expect("first daemon lock should succeed");
+
+    let err = acquire_daemon_lock()
+        .err()
+        .expect("second acquire should fail while the lock is held");
+    let msg = err.to_string();
+
+    // The prefix that `server_start_matches_existing_server` matches is
+    // preserved verbatim so reload/client detection keeps working.
+    assert!(
+        server_start_matches_existing_server(&msg),
+        "conflict message must keep the matched prefix; got: {msg:?}"
+    );
+    // The owner detail is appended so the user can tell which process to kill.
+    assert!(
+        msg.contains(&format!("pid {}", std::process::id())),
+        "conflict message should name the owning pid; got: {msg:?}"
+    );
+    assert!(
+        msg.contains(&format!("version {}", jcode_build_meta::version())),
+        "conflict message should name the owning version; got: {msg:?}"
+    );
+
+    if let Some(prev_runtime) = prev_runtime {
+        crate::env::set_var("JCODE_RUNTIME_DIR", prev_runtime);
+    } else {
+        crate::env::remove_var("JCODE_RUNTIME_DIR");
+    }
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn reap_stale_socket_removes_dead_socket_pair_and_lock() {
     let _guard = crate::storage::lock_test_env();

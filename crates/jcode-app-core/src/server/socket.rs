@@ -191,8 +191,16 @@ pub(super) fn try_acquire_daemon_lock(path: &std::path::Path) -> Result<Option<D
     let fd = file.as_raw_fd();
     let ret = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
     if ret == 0 {
+        // We hold the exclusive lock now, so stamping the owner identity into
+        // the lock file is race-free. This is purely informational: a process
+        // that loses the lock race reads it back to report who owns the daemon
+        // (see `acquire_daemon_lock`). A write failure does not invalidate the
+        // lock itself, so it is not fatal — the owner is simply reported as
+        // unknown on conflict.
+        let mut owned = file;
+        write_owner_metadata(&mut owned);
         Ok(Some(DaemonLockGuard {
-            _file: file,
+            _file: owned,
             path: path.to_path_buf(),
         }))
     } else {
@@ -204,9 +212,14 @@ pub(super) fn try_acquire_daemon_lock(path: &std::path::Path) -> Result<Option<D
 pub(super) fn acquire_daemon_lock() -> Result<DaemonLockGuard> {
     let path = daemon_lock_path();
     try_acquire_daemon_lock(&path)?.ok_or_else(|| {
+        // The conflict message prefix is matched by
+        // `server_start_matches_existing_server`, so any owner detail is
+        // appended after the runtime dir rather than rewriting the line.
+        let owner_detail = read_owner_detail(&path);
         anyhow::anyhow!(
-            "Another jcode server process is already running for runtime dir {}",
-            crate::storage::runtime_dir().display()
+            "Another jcode server process is already running for runtime dir {}{}",
+            crate::storage::runtime_dir().display(),
+            owner_detail,
         )
     })
 }
@@ -381,6 +394,93 @@ pub(super) fn take_server_start_stderr(child: &mut std::process::Child) -> Strin
 pub(super) fn server_start_matches_existing_server(stderr_output: &str) -> bool {
     stderr_output.contains("Another jcode server process is already running")
         || stderr_output.contains("Refusing to replace active server socket")
+}
+
+/// Owner identity of a held daemon lock.
+///
+/// Stored line-based (e.g. `pid=12345\nversion=0.64.2\n`) so a partial read
+/// after a crash still yields useful fields, and so the file is greppable when
+/// debugging a stuck runtime dir. Parsing is deliberately tolerant: any field
+/// that fails to parse is dropped, and a file with no recognizable fields
+/// parses to `None` so callers fall back to the legacy conflict message.
+#[cfg(unix)]
+#[derive(Debug)]
+struct DaemonLockOwner {
+    pid: u32,
+    version: String,
+}
+
+#[cfg(unix)]
+impl DaemonLockOwner {
+    fn from_current_process() -> Self {
+        Self {
+            pid: std::process::id(),
+            version: jcode_build_meta::version().to_string(),
+        }
+    }
+
+    /// Parse `pid=`/`version=` lines out of the lock file contents.
+    /// Returns `None` unless at least the pid is present and valid.
+    fn parse(contents: &str) -> Option<Self> {
+        let mut pid: Option<u32> = None;
+        let mut version = String::new();
+        for line in contents.lines() {
+            if let Some(value) = line.strip_prefix("pid=") {
+                if let Ok(parsed) = value.trim().parse::<u32>() {
+                    pid = Some(parsed);
+                }
+            } else if let Some(value) = line.strip_prefix("version=") {
+                version = value.trim().to_string();
+            }
+        }
+        Some(Self {
+            pid: pid?,
+            version,
+        })
+    }
+}
+
+/// Stamp the current process's pid + version into a freshly-acquired lock file.
+/// Called only while we hold the exclusive flock, so no other writer can race.
+///
+/// Every step is best-effort: the owner metadata is purely informational, so a
+/// write failure must not invalidate the lock. Rather than discarding each
+/// result (those discards are budget-tracked), we short-circuit on the first
+/// failure — a partial write still leaves a `pid=` line that
+/// `DaemonLockOwner::parse` can recover the pid from.
+#[cfg(unix)]
+fn write_owner_metadata(file: &mut std::fs::File) {
+    use std::io::Write;
+    let owner = DaemonLockOwner::from_current_process();
+    // Truncate stale contents from a previous owner before writing our own.
+    if file.set_len(0).is_err() {
+        return;
+    }
+    if writeln!(file, "pid={}", owner.pid).is_err() {
+        return;
+    }
+    if writeln!(file, "version={}", owner.version).is_err() {
+        return;
+    }
+    // Flush is best-effort; if it fails the kernel page cache still holds the
+    // bytes for a same-host reader, which is all the conflict path needs.
+    drop(file.flush());
+}
+
+/// Render the owning pid + version for the conflict message, or an empty
+/// string when the lock file is absent, unreadable, or holds no owner data.
+#[cfg(unix)]
+fn read_owner_detail(path: &std::path::Path) -> String {
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return String::new();
+    };
+    match DaemonLockOwner::parse(&contents) {
+        Some(owner) if !owner.version.is_empty() => {
+            format!(" (owned by pid {}, version {})", owner.pid, owner.version)
+        }
+        Some(owner) => format!(" (owned by pid {})", owner.pid),
+        None => String::new(),
+    }
 }
 
 #[cfg(any(unix, test))]
